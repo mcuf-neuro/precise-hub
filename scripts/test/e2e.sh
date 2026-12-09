@@ -187,7 +187,7 @@ mkdir -p "$DATA_LAKE_PATH/Data/UKK/00500/UKK_00501" && echo x > "$DATA_LAKE_PATH
 "$REBUILD" > "$T/rebuild.log" 2>&1
 check "rebuild finds injected case"        '[[ $(jq ".case_count" $IDX) -eq 12 ]] && jq -e ".cases[] | select(.id==\"UKK_00501\") | .source == \"unknown\"" $IDX >/dev/null'
 check "rebuild keeps added_at"             '[[ "$(jq -r ".cases[] | select(.id==\"UKF_00042\") | .added_at" $IDX)" == "$added" ]]'
-check "index overview per org"             'jq -e "(.by_org | length) == 7 and (.by_org[0].org == \"FAU\") and ([.by_org[].case_count] | add) == .case_count and (.by_org[] | select(.org==\"UKK\") | .case_count >= 1 and .added_last_30d >= 1) and (.by_org[] | select(.org==\"FAU\") | .case_count == 0)" $IDX >/dev/null'
+check "index overview per org"             'jq -e "(.by_org | length) == 9 and (.by_org[0].org == \"BCN\") and ([.by_org[].case_count] | add) == .case_count and (.by_org[] | select(.org==\"UKK\") | .case_count >= 1 and .added_last_30d >= 1) and (.by_org[] | select(.org==\"FAU\") | .case_count == 0)" $IDX >/dev/null'
 check "overview page published"            'grep -q "PRECISE Data Lake Overview" $DEG_PATH/UKF/overview.html && grep -q "<td>UKK</td>" $DEG_PATH/UKK/overview.html && ! grep -q "<td>FAU</td>" $DEG_PATH/UKK/overview.html'
 gen=$(jq -r .generated $DEG_PATH/UKK/index.json); "$REBUILD" > "$T/rebuild1.log" 2>&1
 check "unchanged rebuild not republished"  '[[ "$(jq -r .generated $DEG_PATH/UKK/index.json)" == "$gen" ]] && grep -q "Index unchanged" $T/rebuild1.log'
