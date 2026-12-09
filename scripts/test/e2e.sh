@@ -195,6 +195,24 @@ rm -f "$IDX"; "$REBUILD" --no-publish > "$T/rebuild2.log" 2>&1
 check "rebuild without index uses logs"    '[[ $(jq ".case_count" $IDX) -eq 12 ]] && [[ "$(jq -r ".cases[] | select(.id==\"UKF_00042\") | .added_at + \" \" + .source + \" \" + .package" $IDX)" == "$added deg UKF_2026-09-24_00.tar.zst" ]]'
 check "rebuild republished"                '[[ $(jq ".case_count" $DEG_PATH/UKK/index.json) -eq 12 ]]'
 
+echo "# upload: a source that cannot be deleted or renamed is handled once (needs non-root)"
+if [[ $EUID -ne 0 ]]; then
+  PKG="$DEG_PATH/UKK/upload/UKK_2026-09-24_20"; UH="$LOCAL_STAGING_PATH/state/upload-handled"
+  mkdir -p "$PKG"; mkpkg "$PKG" UKK_00401 UKK_00401; mkpkg "$PKG" badname2 UKK_00402
+  age '5 minutes ago' "$PKG/badname2.tar.zst"
+  chmod 555 "$PKG"
+  run "$DEPLOY" deploy_stuck1; run "$DEPLOY" deploy_stuck2; run "$DEPLOY" deploy_stuck3
+  check "undeletable upload stored once"   '[[ -d $DATA_LAKE_PATH/Data/UKK/00400/UKK_00401 && $(msgs UKK upload_stored_UKK_00401) -eq 1 && -f $PKG/UKK_00401.tar.zst ]]'
+  check "unrenamable upload rejected once" '[[ $(msgs UKK upload_rejected_badname2) -eq 1 && -f $PKG/badname2.tar.zst ]]'
+  check "later cycles quiet"               '! grep -q ERROR $T/deploy_stuck2.log $T/deploy_stuck3.log'
+  chmod 755 "$PKG"
+  run "$DEPLOY" deploy_stuck4
+  check "removed once the source allows"   '[[ ! -e $PKG/UKK_00401.tar.zst && -f $PKG/badname2.tar.zst.rejected && -z "$(ls $UH)" && $(msgs UKK upload_stored_UKK_00401) -eq 1 && $(msgs UKK upload_rejected_badname2) -eq 1 ]]'
+  rm -rf "$PKG"
+else
+  echo "skip - running as root"
+fi
+
 echo "# staging"
 check "staging clean after cycles"         '[[ -z "$(find $LOCAL_STAGING_PATH/deploy $LOCAL_STAGING_PATH/fetch -type f)" ]]'
 

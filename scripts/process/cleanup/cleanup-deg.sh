@@ -54,7 +54,7 @@ remove_file() {
   if [[ $DRY_RUN -eq 1 ]]; then
     log_info "[dry-run] would remove file: $1"
   else
-    rm -f -- "$1"
+    rm -f -- "$1" 2>/dev/null || true
   fi
 }
 
@@ -78,6 +78,11 @@ clean_area() {
   # Files: directly in the area or inside one package folder
   while IFS= read -r -d '' f; do
     remove_file "$f"
+    # The DEG may refuse (file locked by a client, missing permission): try again next run
+    if [[ $DRY_RUN -eq 0 && -e "$f" ]]; then
+      log_warn "Could not remove stale file: $f"
+      continue
+    fi
     removed+=("${f#"${dir}/"}")
     touched_dirs["$(dirname "$f")"]=1
   done < <(find "$dir" -mindepth 1 -maxdepth 2 -type f -mmin +"${expiry_min}" -print0 2>/dev/null)

@@ -17,7 +17,66 @@ source "${PROCESS_DIR}/index.sh"
 ensure_directories() {
   mkdir -p "${DEPLOY_STAGING_PATH}"
   mkdir -p "${STATE_PATH}/checksum-failed"
+  mkdir -p "${HANDLED_PATH}"
   mkdir -p "${LOG_PATH}"
+}
+
+# Uploads that were handled (stored, rejected or marked as mismatch) but could not
+# be removed or renamed on the source (file locked by the partner's client, missing
+# permission, ...) are remembered here, so they are not handled again every cycle.
+# One marker per archive: size+mtime of archive and checksum file, the pending
+# action (delete | reject | mismatch) and the archive path.
+HANDLED_PATH="${STATE_PATH}/upload-handled"
+
+handled_marker() {
+  local rel="${1#/}"
+  echo "${HANDLED_PATH}/${rel//\//__}"
+}
+
+upload_sig() {
+  { stat -c '%s %Y' "$1" "${1}.sha256" 2>/dev/null || true; } | tr '\n' ' '
+}
+
+mark_handled() {
+  printf '%s\n%s\n%s\n' "$(upload_sig "$1")" "$2" "$1" > "$(handled_marker "$1")"
+}
+
+# Remove or rename a handled upload on its source. Returns 0 once nothing is left
+# to do, 1 if the source refused.
+finish_handled() {
+  local archive_file="$1" action="$2"
+  case "$action" in
+    delete)
+      rm -f "$archive_file" 2>/dev/null || true
+      [[ ! -e "$archive_file" ]] || return 1
+      rm -f "${archive_file}.sha256" 2>/dev/null || true
+      ;;
+    reject)
+      mv -f "$archive_file" "${archive_file}.rejected" 2>/dev/null || true
+      [[ ! -e "$archive_file" ]] || return 1
+      if [[ -f "${archive_file}.sha256" ]]; then
+        mv -f "${archive_file}.sha256" "${archive_file}.sha256.rejected" 2>/dev/null || true
+      fi
+      ;;
+    mismatch)
+      mv -f "${archive_file}.sha256" "${archive_file}.sha256.mismatch" 2>/dev/null || true
+      [[ ! -e "${archive_file}.sha256" ]] || return 1
+      ;;
+  esac
+  return 0
+}
+
+# Markers of uploads that are gone from their source in the meantime
+prune_handled() {
+  local marker path
+  shopt -s nullglob
+  for marker in "${HANDLED_PATH}"/*; do
+    path=$(sed -n 3p "$marker")
+    if [[ -z "$path" || ! -e "$path" ]]; then
+      rm -f "$marker"
+    fi
+  done
+  shopt -u nullglob
 }
 
 # Strip any supported archive extension from a file name
@@ -49,9 +108,9 @@ reject_upload() {
   local filename
   filename=$(basename "$archive_file")
 
-  mv -f "$archive_file" "${archive_file}.rejected"
-  if [[ -f "${archive_file}.sha256" ]]; then
-    mv -f "${archive_file}.sha256" "${archive_file}.sha256.rejected"
+  if ! finish_handled "$archive_file" reject; then
+    log_error "Could not rename rejected upload, it will not be handled again: ${archive_file}"
+    mark_handled "$archive_file" reject
   fi
 
   log_error "Rejected upload ${filename}: ${reason}"
@@ -78,7 +137,10 @@ mark_checksum_mismatch() {
   local filename
   filename=$(basename "$archive_file")
 
-  mv -f "${archive_file}.sha256" "${archive_file}.sha256.mismatch"
+  if ! finish_handled "$archive_file" mismatch; then
+    log_error "Could not rename mismatching checksum file, the upload will not be handled again: ${archive_file}"
+    mark_handled "$archive_file" mismatch
+  fi
   rm -f "${STATE_PATH}/checksum-failed/${filename}"
 
   log_error "Checksum mismatch on finished upload, marked: ${filename}"
@@ -265,13 +327,13 @@ process_archive() {
   fi
 
   # Step 5c: Delete the source archive from DEG (data is now in the data lake)
-  rm -f "$archive_file"
-  local checksum_file="${archive_file}.sha256"
-  if [[ -f "$checksum_file" ]]; then
-    rm -f "$checksum_file"
+  if finish_handled "$archive_file" delete; then
+    log_json "\"action\": \"cleanup_source\", \"file\": \"${filename}\", \"result\": \"deleted\""
+  else
+    log_error "Could not delete source archive, it will not be processed again: ${archive_file}"
+    log_json "\"action\": \"cleanup_source\", \"file\": \"${filename}\", \"result\": \"delete_failed\""
+    mark_handled "$archive_file" delete
   fi
-
-  log_json "\"action\": \"cleanup_source\", \"file\": \"${filename}\", \"result\": \"deleted\""
 
   write_message "$org" "$(jq -n \
     --arg file "$filename" \
@@ -331,6 +393,26 @@ process_org_source() {
 
       local filename
       filename=$(basename "$archive_file")
+
+      # Handled before, but the source refused the removal: only retry that.
+      # A changed file is a new upload.
+      local marker handled_sig handled_action
+      marker=$(handled_marker "$archive_file")
+      if [[ -f "$marker" ]]; then
+        handled_sig=$(sed -n 1p "$marker")
+        handled_action=$(sed -n 2p "$marker")
+        if [[ "$handled_sig" == "$(upload_sig "$archive_file")" ]]; then
+          if finish_handled "$archive_file" "$handled_action"; then
+            rm -f "$marker"
+            log_info "Handled upload removed from source: ${filename} (${source_label})"
+          else
+            mark_handled "$archive_file" "$handled_action"
+          fi
+          continue
+        fi
+        rm -f "$marker"
+      fi
+
       local base_check
       base_check=$(strip_archive_ext "$filename")
 
@@ -402,6 +484,7 @@ process_org_source() {
 run_processing_cycle() {
   log_info "Starting processing cycle..."
   ensure_directories
+  prune_handled
 
   for source_base in ${UPLOAD_SOURCES}; do
     # Derive a human-readable label from the mount path
