@@ -240,7 +240,7 @@ sudo systemctl enable --now precise-hub-fetch
 The deploy loop runs continuously (default: every 10 seconds) and scans for new archive files.
 
 **Upload sources scanned:**
-- `/mnt/deg/{ORG}/upload/` — all 7 organizations (DEG, external partners)
+- `/mnt/deg/{ORG}/upload/` — all 9 organizations (DEG, external partners)
 - `/mnt/forschungsspeicher/{ORG}/upload/` — UKF local imports (Forschungsspeicher)
 
 The source is recorded in every log entry (`"source": "deg"` or `"source": "forschungsspeicher"`), so you can always trace where a package entered the data lake.
@@ -253,6 +253,8 @@ The source is recorded in every log entry (`"source": "deg"` or `"source": "fors
 5. Delete the source archive from the DEG (only if every folder was stored or already existed; otherwise the archive is kept and retried next cycle)
 6. Write an `upload` message to `[ORG]/messages/` and a JSON log to `/mnt/data-lake/logs/`
 
+**Uploads the DEG does not let go of:** if the source archive cannot be deleted (step 5) or a rejected upload cannot be renamed, the hub logs one error, remembers the file in `LOCAL_STAGING_PATH/state/upload-handled/` (size and modification time) and only retries the removal on later cycles. The upload is neither stored nor reported a second time; a changed file under the same name is handled as a new upload.
+
 **Rejected uploads:** an archive with an invalid name, a corrupt archive, or one without `ORG_NNNNN` folders at the top level is renamed to `NAME.rejected` (checksum to `NAME.sha256.rejected`) and an error message is written. A finished upload whose checksum does not match gets its checksum file renamed to `NAME.sha256.mismatch`; the archive is kept and skipped until a new `.sha256` file arrives. A mismatch is only declared once the archive has been stable for `STABILITY_THRESHOLD` seconds, so a checksum uploaded before the archive is complete just waits.
 
 ### Fetch Pipeline (Requests)
@@ -260,17 +262,19 @@ The source is recorded in every log entry (`"source": "deg"` or `"source": "fors
 The fetch loop runs continuously (default: every 30 seconds) and scans for new JSON request files.
 
 **Request source scanned:**
-- `/mnt/deg/{ORG}/requests/` — all 7 organizations
+- `/mnt/deg/{ORG}/requests/` — all 9 organizations
 
 **Processing steps:**
-1. Discover `.json` request files
+1. Discover `.json` request files. A file is read only after it has been unchanged for `FETCH_REQUEST_SETTLE_SECONDS`, so a request that is still being written is not rejected as invalid.
 2. Parse, validate (known org, valid ID format, IDs exist in data lake)
 3. Space checks from the data lake folder sizes, before anything is copied: the request is rejected if the DEG or the local staging area lacks the space. Then write "received" message to `[ORG]/messages/`
 4. For each case: rsync from data lake to local staging (`/var/tmp/precise-hub/fetch/`), create `ORG_NNNNN.tar.zst`, check its size (a package above `FETCH_MAX_CASE_SIZE` is skipped and listed in `too_large_ids`; the request fails once the packages exceed `FETCH_MAX_SIZE` in total), add `.sha256`, transfer both into `[ORG]/download/ORG_fetch_YYYY-MM-DD_NN/`. Finally write `manifest.json` there.
 5. Write "ready" message to `[ORG]/messages/`, archive request file to `[ORG]/archived-requests/`
 6. Write JSON log to `/mnt/data-lake/logs/`
 
-Failed requests (invalid JSON, unknown organization, no IDs found, transfer errors) are archived too, as `<timestamp>__FAILED__<request>.json`, after the error message has been written. A request is therefore never processed twice; to retry, the partner submits a new request file.
+Failed requests (invalid JSON, unknown organization, no IDs found, transfer errors) are archived too, as `<timestamp>__FAILED__<request>.json`, after the error message has been written. To retry, the partner submits a new request file.
+
+**A request is processed once, even if it cannot be archived.** The DEG may refuse to move the file (locked by the partner's WebDAV client, missing permission, `archived-requests/` not creatable). The hub then remembers the request in `LOCAL_STAGING_PATH/state/fetch-handled/` (file content hash and outcome), logs one `Could not move request to archived-requests` error with the reason, and on later cycles only retries the move. The marker goes away when the move succeeds or the partner deletes the file; a file with the same name but different content counts as a new request.
 
 ### DEG Cleanup
 
@@ -352,14 +356,15 @@ Edit `scripts/process/config.sh` to adjust processing parameters. The mount poin
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ORGANIZATIONS` | `UKK MUV UKF UHD MUI UKE FAU` | Organization codes to monitor |
+| `ORGANIZATIONS` | `BCN LMU UKK MUV UKF UHD MUI UKE FAU` | Organization codes to monitor |
 | `UPLOAD_SOURCES` | `${DEG_PATH} ${FORSCHUNGSSPEICHER_PATH}` | Paths scanned for `{ORG}/upload/` folders |
 | `DEPLOY_LOOP_INTERVAL` | `10` | Seconds between deploy processing cycles |
 | `FETCH_LOOP_INTERVAL` | `30` | Seconds between fetch processing cycles |
 | `STABILITY_THRESHOLD` | `60` | Seconds a file must be unchanged before a checksum mismatch or invalid name is declared (and before processing, if `REQUIRE_CHECKSUM=0`) |
 | `REQUIRE_CHECKSUM` | `1` | Process archives only with a matching `.sha256` file |
 | `MISSING_CHECKSUM_TIMEOUT_MINUTES` | `60` | Reject an archive that has had no checksum file for this long |
-| `FETCH_MAX_SIZE` | `20G` | Maximum total size of the compressed packages of one fetch request |
+| `FETCH_REQUEST_SETTLE_SECONDS` | `15` | Seconds a request file must be unchanged before it is read |
+| `FETCH_MAX_SIZE` | `250G` | Maximum total size of the compressed packages of one fetch request |
 | `FETCH_MAX_CASE_SIZE` | `15G` | Maximum size of one compressed case package; larger cases are skipped |
 | `DEG_CAPACITY_BYTES` | `500G` | Space allotted to the hub on the DEG; free space is the smaller of `df` and this minus the files in upload/download |
 | `DEG_SPACE_MARGIN` | `1G` | Free space always kept on the DEG |
@@ -380,3 +385,6 @@ sudo systemctl restart precise-hub-fetch
 ## Container Deployment (Alternative)
 
 For container-based deployment using rootless Podman, see [docs/container-setup.md](docs/container-setup.md).
+## License
+
+MIT, see [LICENSE](LICENSE).
