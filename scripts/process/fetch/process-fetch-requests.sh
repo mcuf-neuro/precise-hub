@@ -13,21 +13,35 @@ source "${PROCESS_DIR}/validation.sh"
 source "${PROCESS_DIR}/messages.sh"
 source "${PROCESS_DIR}/space.sh"
 
+# Requests that were processed but could not be moved out of requests/ (file locked
+# by the partner's client, missing permission on the DEG, ...) are remembered here,
+# so they are not processed again every cycle. One marker per request, holding
+# "<sha256 of the request file> <outcome>".
+HANDLED_PATH="${STATE_PATH}/fetch-handled"
+
 ensure_directories() {
   mkdir -p "${FETCH_STAGING_PATH}"
+  mkdir -p "${HANDLED_PATH}"
   mkdir -p "${LOG_PATH}"
+}
+
+request_hash() {
+  sha256sum "$1" 2>/dev/null | awk '{print $1}'
 }
 
 # Move a processed request out of requests/ into archived-requests/ (partner-visible)
 # and copy it to the data lake logs. A request is archived whether it succeeded or
-# failed, otherwise it would be picked up again every cycle. Failed requests carry a
-# FAILED marker in the archived name; the error message in messages/ has the details.
+# failed. Failed requests carry a FAILED marker in the archived name; the error
+# message in messages/ has the details.
+# If the move fails, the request is marked as handled instead: the cycle then only
+# retries the move and never processes the same file content twice.
 archive_request() {
   local request_file="$1"
   local org="$2"
   local outcome="$3"   # "ok" or "failed"
   local filename
   filename=$(basename "$request_file")
+  local marker="${HANDLED_PATH}/${org}__${filename}"
 
   local archive_dir="${DEG_PATH}/${org}/archived-requests"
   local archive_ts
@@ -36,11 +50,36 @@ archive_request() {
   if [[ "$outcome" != "ok" ]]; then
     archived_name="${archive_ts}__FAILED__${filename}"
   fi
-  mkdir -p "$archive_dir"
-  mv -f "$request_file" "${archive_dir}/${archived_name}"
-  cp "${archive_dir}/${archived_name}" "${LOG_PATH}/" || true
 
-  log_json "\"action\": \"archive_request\", \"file\": \"${filename}\", \"outcome\": \"${outcome}\", \"archived_to\": \"${archive_dir}/${archived_name}\""
+  local hash err
+  hash=$(request_hash "$request_file") || hash=""
+
+  if err=$( { mkdir -p "$archive_dir" && mv -f "$request_file" "${archive_dir}/${archived_name}"; } 2>&1 ); then
+    # After an earlier failed attempt the data lake copy exists already
+    if [[ ! -f "$marker" ]]; then
+      cp "${archive_dir}/${archived_name}" "${LOG_PATH}/" || true
+    fi
+    log_json "\"action\": \"archive_request\", \"file\": \"${filename}\", \"outcome\": \"${outcome}\", \"result\": \"archived\", \"archived_to\": \"${archive_dir}/${archived_name}\""
+    if [[ ! -e "$request_file" ]]; then
+      rm -f "$marker"
+      return 0
+    fi
+    # Moved, yet a file of that name is there again (e.g. a client syncing it
+    # back): keep it from being processed or archived a second time.
+    log_error "Request is back in requests/ after it was archived, it will not be processed again: ${org}/${filename}"
+    echo "${hash:--} ${outcome} archived" > "$marker"
+    return 0
+  fi
+
+  if [[ ! -f "$marker" ]]; then
+    err="${err//[\"\\]/}"
+    err="${err//$'\n'/; }"
+    cp "$request_file" "${LOG_PATH}/${archived_name}" 2>/dev/null || true
+    log_error "Could not move request to archived-requests, it will not be processed again: ${org}/${filename} (${err})"
+    log_json "\"action\": \"archive_request\", \"file\": \"${filename}\", \"outcome\": \"${outcome}\", \"result\": \"failed\""
+  fi
+  echo "${hash:--} ${outcome}" > "$marker"
+  return 0
 }
 
 # Process a single fetch request file
@@ -370,13 +409,47 @@ run_fetch_cycle() {
       continue
     fi
 
+    local marker name handled_hash handled_outcome handled_state current_hash
     shopt -s nullglob
     for request_file in "${requests_dir}"/*.json; do
       if [[ ! -f "$request_file" ]]; then
         continue
       fi
 
+      # Processed before, but the file could not be moved away: only retry the
+      # move. Different content under the same name is a new request.
+      marker="${HANDLED_PATH}/${org}__$(basename "$request_file")"
+      if [[ -f "$marker" ]]; then
+        handled_hash="" handled_outcome="" handled_state=""
+        read -r handled_hash handled_outcome handled_state < "$marker" || true
+        current_hash=$(request_hash "$request_file") || current_hash=""
+        if [[ -z "$current_hash" ]]; then
+          continue
+        fi
+        if [[ "$current_hash" == "$handled_hash" ]]; then
+          if [[ "$handled_state" != "archived" ]]; then
+            archive_request "$request_file" "$org" "${handled_outcome:-ok}"
+          fi
+          continue
+        fi
+        rm -f "$marker"
+      fi
+
+      # A file that is still being written would be rejected as invalid
+      if ! is_file_stable "$request_file" "${FETCH_REQUEST_SETTLE_SECONDS}"; then
+        log_debug "Request file still settling: ${request_file}"
+        continue
+      fi
+
       process_request "$request_file" "$org" || true
+    done
+
+    # Markers of requests the partner has removed in the meantime
+    for marker in "${HANDLED_PATH}/${org}__"*; do
+      name="${marker##*/}"
+      if [[ ! -e "${requests_dir}/${name#"${org}__"}" ]]; then
+        rm -f "$marker"
+      fi
     done
     shopt -u nullglob
   done

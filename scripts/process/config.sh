@@ -42,6 +42,7 @@ MISSING_CHECKSUM_TIMEOUT_MINUTES=60
 
 # Fetch settings
 FETCH_LOOP_INTERVAL=30     # How often to check for new fetch requests (seconds)
+FETCH_REQUEST_SETTLE_SECONDS="${FETCH_REQUEST_SETTLE_SECONDS:-15}"  # A request file must be unchanged for this long before it is read
 # Size limits apply to the compressed packages (.tar.zst) as transferred via the DEG
 FETCH_MAX_SIZE="${FETCH_MAX_SIZE:-250G}"       # Maximum total size of the packages of one fetch request
 FETCH_MAX_CASE_SIZE="${FETCH_MAX_CASE_SIZE:-15G}"  # Maximum size of a single case package; larger cases are skipped

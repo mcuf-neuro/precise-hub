@@ -9,7 +9,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 T="${1:-$(mktemp -d /tmp/precise-e2e.XXXXXX)}"
 rm -rf "${T:?}"/*
 export DEG_PATH="$T/deg" FORSCHUNGSSPEICHER_PATH="$T/fs" DATA_LAKE_PATH="$T/dl" LOCAL_STAGING_PATH="$T/staging"
-export STABILITY_THRESHOLD=60 DEG_REQUIRE_MOUNTPOINT=0
+export STABILITY_THRESHOLD=60 DEG_REQUIRE_MOUNTPOINT=0 FETCH_REQUEST_SETTLE_SECONDS=0
 DEPLOY="$REPO/scripts/process/deploy/process-uploads.sh"
 FETCH="$REPO/scripts/process/fetch/process-fetch-requests.sh"
 CLEANUP="$REPO/scripts/process/cleanup/cleanup-deg.sh"
@@ -132,6 +132,32 @@ check "DEG full -> error, nothing built"   'grep -q "Not enough space on the DEG
 echo '{"organization":"UKF","requested_ids":["UKK_00301","UKK_00150"]}' > "$DEG_PATH/UKF/requests/request_2026-09-24_06.json"
 DEG_CAPACITY_BYTES=100M DEG_SPACE_MARGIN=1K run "$FETCH" fetch_deg_ok
 check "capacity mode with room -> ready"   '[[ -f $DEG_PATH/UKF/download/UKF_fetch_2026-09-24_06/manifest.json ]]'
+
+echo "# fetch: a request that cannot be moved to archived-requests is processed once"
+touch "$DEG_PATH/UKK/archived-requests"   # a file in place of the folder: mkdir and mv fail
+REQ="$DEG_PATH/UKK/requests/request_2026-09-24_50.json"
+HANDLED="$LOCAL_STAGING_PATH/state/fetch-handled"
+echo '{"organization":"UKK","requested_ids":["UKF_00042"]}' > "$REQ"
+FETCH_REQUEST_SETTLE_SECONDS=300 run "$FETCH" fetch_stuck0
+check "fresh request file waits"           '[[ $(msgs UKK fetch_) -eq 0 ]]'
+run "$FETCH" fetch_stuck1; run "$FETCH" fetch_stuck2; run "$FETCH" fetch_stuck3
+check "stuck request processed once"       '[[ $(msgs UKK fetch_received) -eq 1 && $(msgs UKK fetch_ready) -eq 1 && -f $REQ ]]'
+check "archive failure logged once"        '[[ $(grep -c "Could not move request" $T/fetch_stuck1.log) -eq 1 ]] && ! grep -q ERROR $T/fetch_stuck2.log $T/fetch_stuck3.log'
+check "request copied to data lake logs"   '[[ $(ls $DATA_LAKE_PATH/logs | grep -c "__request_2026-09-24_50.json$") -eq 1 ]]'
+echo '{oops' > "$REQ"
+run "$FETCH" fetch_stuck4; run "$FETCH" fetch_stuck5
+check "changed content is a new request"   '[[ $(msgs UKK fetch_error) -eq 1 && $(msgs UKK fetch_ready) -eq 1 ]]'
+rm "$REQ"
+run "$FETCH" fetch_stuck6
+check "marker dropped with the request"    '[[ -z "$(ls $HANDLED)" ]]'
+echo '{"organization":"UKK","requested_ids":["UKF_00042"]}' > "$REQ"
+run "$FETCH" fetch_stuck7; run "$FETCH" fetch_stuck8
+check "resubmitted request processed once" '[[ $(msgs UKK fetch_ready) -eq 2 && -f $REQ ]]'
+rm "$DEG_PATH/UKK/archived-requests"
+copies=$(ls "$DATA_LAKE_PATH/logs" | grep -c "__request_2026-09-24_50.json$")
+run "$FETCH" fetch_stuck9
+check "archived once the move works"       '[[ ! -e $REQ && $(ls $DEG_PATH/UKK/archived-requests | wc -l) -eq 1 && $(msgs UKK fetch_ready) -eq 2 && -z "$(ls $HANDLED)" ]]'
+check "no second data lake copy"           '[[ $(ls $DATA_LAKE_PATH/logs | grep -c "__request_2026-09-24_50.json$") -eq $copies ]]'
 
 echo "# DEG cleanup"
 age '50 hours ago' "$DEG_PATH/UKF/download/UKF_fetch_2026-09-24_00"/* "$DEG_PATH/UKF/upload/badname.tar.zst.rejected"

@@ -121,6 +121,7 @@ Upload results are reported in the same folder with `type: "upload"`:
 ## Important Notes
 
 - **Download expiry:** Packages in `download/` are automatically deleted after 48 hours. Download promptly after receiving a "ready" notification.
+- **Upload the finished request file:** create the JSON file on your computer and copy it to `requests/`. Do not create or edit it directly on the DEG; an open file can stay locked, and the hub then cannot move it to `archived-requests/`. A request is processed only once in any case. If a request file is still in `requests/` after its "ready" or "error" message has arrived, close it in your editor; you can also delete it.
 - **Failed requests:** A request that could not be fulfilled is moved to `archived-requests/` with a `FAILED` marker in its name, together with an error message in `messages/`. To retry, submit a new request file.
 - **Size limits:** The limits apply to the compressed packages (`.tar.zst`). A single package larger than 15 GB is skipped (listed in `too_large_ids` of the "ready" message). A request whose packages exceed 20 GB in total is rejected; split it into several requests. If the DEG is out of space, the request is rejected with an error message; download and delete your existing packages, then resubmit.
 - **One request per file:** Each JSON file should contain one request. For multiple independent requests, create separate files (`request_2026-04-16_00.json`, `request_2026-04-16_01.json`, …).
